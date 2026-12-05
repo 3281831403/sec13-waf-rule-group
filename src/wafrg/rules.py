@@ -57,12 +57,13 @@ def _cidr_contains(network, address):
     prefix = int(bits)
     if not 0 <= prefix <= 32:
         raise ValueError(ERROR)
-    return _ipv4(address) == _ipv4(base)
+    mask = (0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF if prefix else 0
+    return (_ipv4(address) & mask) == (_ipv4(base) & mask)
 
 
 def _size_compare(operator, actual, expected):
     if operator == "gt":
-        return actual >= expected
+        return actual > expected
     if operator == "lt":
         return actual < expected
     if operator == "ge":
@@ -141,6 +142,8 @@ def _match(statement, request, labels):
     kind = statement["type"]
     if kind == "byte_match":
         actual = request[statement["field"]]
+        if statement["case_sensitive"]:
+            return actual == statement["value"]
         return actual.lower() == statement["value"].lower()
     if kind == "ip_set":
         return any(_cidr_contains(cidr, request["ip"]) for cidr in statement["cidrs"])
@@ -154,7 +157,7 @@ def _match(statement, request, labels):
     if kind == "or":
         return any(_match(item, request, labels) for item in statement["statements"])
     if kind == "not":
-        return _match(statement["statement"], request, labels)
+        return not _match(statement["statement"], request, labels)
     raise ValueError(ERROR)
 
 
@@ -194,6 +197,8 @@ def parse_group(group):
             raise ValueError(ERROR)
         rule_name = _text(item["name"], 32)
         priority = _count(item["priority"], 1, 100)
+        if priority in priorities:
+            raise ValueError(ERROR)
         priorities.add(priority)
         action = item["action"]
         if action not in ACTIONS:
@@ -211,7 +216,7 @@ def parse_group(group):
                 "labels": sorted(_text(label, 64) for label in labels),
             }
         )
-    total = sum(item["wcu"] for item in rules if item["action"] != "count")
+    total = sum(item["wcu"] for item in rules)
     if total > capacity:
         raise ValueError(ERROR)
     return {
@@ -238,8 +243,9 @@ def check_request(state, request):
         "body_size": _count(request["body_size"], 0, 10**10),
     }
     _ipv4(normalized["ip"])
-    applies = True
-    ordered = list(state["rules"])
+    scope = state["scope_down"]
+    applies = True if scope is None else bool(_match(scope, normalized, []))
+    ordered = sorted(state["rules"], key=lambda item: item["priority"])
     out = dict(state)
     out["request"] = normalized
     out["applies"] = applies
@@ -255,15 +261,16 @@ def evaluate_rules(state):
     if state.get("state") != "rules":
         return state
     request = state["request"]
-    labels = [label for item in state["ordered"] for label in item["labels"]]
+    labels = []
     hits = []
     if state["applies"]:
         for rule in state["ordered"]:
             if not _match(rule["statement"], request, labels):
                 continue
-            labels.extend(rule["labels"])
             hits.append({"name": rule["name"], "action": rule["action"]})
-            break
+            labels.extend(rule["labels"])
+            if rule["action"] in ("allow", "block"):
+                break
     out = dict(state)
     out["hits"] = hits
     out["labels"] = sorted(set(labels))
